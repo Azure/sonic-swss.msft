@@ -247,7 +247,7 @@ bool OrchDaemon::init()
     };
 
     VNetOrch *vnet_orch;
-    vnet_orch = new VNetOrch(m_applDb, APP_VNET_TABLE_NAME);
+    vnet_orch = new VNetOrch(m_applDb, APP_VNET_TABLE_NAME, m_stateDb, STATE_VRF_OBJECT_TABLE_NAME);
 
     gDirectory.set(vnet_orch);
     VNetRouteOrch *vnet_rt_orch = new VNetRouteOrch(m_applDb, vnet_tables, vnet_orch);
