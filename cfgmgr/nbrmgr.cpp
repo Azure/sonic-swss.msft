@@ -41,6 +41,55 @@ static bool send_message(struct nl_sock *sk, struct nl_msg *msg)
     return rc;
 }
 
+static int neigh_state_cb(struct nl_msg *msg, void *arg)
+{
+    struct nlmsghdr *hdr = nlmsg_hdr(msg);
+
+    if (hdr->nlmsg_type == RTM_NEWNEIGH && nlmsg_datalen(hdr) >= static_cast<int>(sizeof(struct ndmsg)))
+    {
+        *static_cast<int *>(arg) = static_cast<struct ndmsg *>(nlmsg_data(hdr))->ndm_state;
+    }
+
+    return NL_OK;
+}
+
+/*
+ * Returns true if the kernel has a PERMANENT/NOARP entry for ip on alias.
+ * sk must not be m_nl_sock, since the ACKs of m_nl_sock requests are never read.
+ */
+static bool isStaticNeighbor(struct nl_sock *sk, const string& alias, const IpAddress& ip)
+{
+    if (!sk)
+    {
+        return false;
+    }
+
+    int state = 0;
+    struct nl_msg *msg = NULL;
+    struct ndmsg ndm = {};
+    auto ip_addr = ip.getIp();
+
+    ndm.ndm_family = ip.isV4() ? AF_INET : AF_INET6;
+    ndm.ndm_ifindex = if_nametoindex(alias.c_str());
+
+    if (!(msg = nlmsg_alloc_simple(RTM_GETNEIGH, 0)) ||
+        nlmsg_append(msg, &ndm, sizeof(ndm), NLMSG_ALIGNTO) < 0 ||
+        (ip.isV4() ? nla_put(msg, NDA_DST, sizeof(struct in_addr), &ip_addr.ip_addr.ipv4_addr) :
+                     nla_put(msg, NDA_DST, sizeof(struct in6_addr), &ip_addr.ip_addr.ipv6_addr)) < 0 ||
+        nl_send_auto(sk, msg) < 0)
+    {
+        nlmsg_free(msg);
+        return false;
+    }
+
+    nlmsg_free(msg);
+    nl_socket_modify_cb(sk, NL_CB_VALID, NL_CB_CUSTOM, neigh_state_cb, &state);
+    /* Fails with NLE_OBJ_NOTFOUND if there is no entry, leaving state 0 */
+    nl_recvmsgs_default(sk);
+
+    return (state & (NUD_PERMANENT | NUD_NOARP)) != 0;
+}
+
 NbrMgr::NbrMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, const vector<string> &tableNames) :
         Orch(cfgDb, tableNames),
         m_statePortTable(stateDb, STATE_PORT_TABLE_NAME),
@@ -59,6 +108,18 @@ NbrMgr::NbrMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, con
     else if ((err = nl_connect(m_nl_sock, NETLINK_ROUTE)) < 0)
     {
         SWSS_LOG_ERROR("Netlink socket connect failed, error '%s'", nl_geterror(err));
+    }
+
+    m_nl_query_sock = nl_socket_alloc();
+    if (!m_nl_query_sock)
+    {
+        SWSS_LOG_ERROR("Netlink query socket alloc failed");
+    }
+    else if ((err = nl_connect(m_nl_query_sock, NETLINK_ROUTE)) < 0)
+    {
+        SWSS_LOG_ERROR("Netlink query socket connect failed, error '%s'", nl_geterror(err));
+        nl_socket_free(m_nl_query_sock);
+        m_nl_query_sock = NULL;
     }
 
     auto consumerStateTable = new swss::ConsumerStateTable(appDb, APP_NEIGH_RESOLVE_TABLE_NAME,
@@ -110,6 +171,16 @@ bool NbrMgr::isNeighRestoreDone()
 bool NbrMgr::setNeighbor(const string& alias, const IpAddress& ip, const MacAddress& mac)
 {
     SWSS_LOG_ENTER();
+
+    /*
+     * NTF_USE on an existing entry clears NUD_PERMANENT, which would
+     * break static entries such as zebra's RFC 5549 169.254.0.1 neighbors.
+     */
+    if (!mac && isStaticNeighbor(m_nl_query_sock, alias, ip))
+    {
+        SWSS_LOG_NOTICE("Neighbor '%s' on '%s' is static, skip resolve", ip.to_string().c_str(), alias.c_str());
+        return true;
+    }
 
     struct nl_msg *msg = nlmsg_alloc();
     if (!msg)
