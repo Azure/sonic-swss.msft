@@ -546,6 +546,15 @@ bool RouteSync::getEvpnNextHop(struct nlmsghdr *h, int received_bytes,
                     gw_af = AF_INET6;                    
                 }
             }
+            else if (tb[RTA_VIA])
+            {
+                struct rtvia *via = (struct rtvia *)RTA_DATA(tb[RTA_VIA]);
+                gw_af = via->rtvia_family;
+                if (gw_af == AF_INET6)
+                    memcpy(ipv6_address.s6_addr, via->rtvia_addr, IPV6_MAX_BYTE);
+                else
+                    memcpy(gateaddr, via->rtvia_addr, IPV4_MAX_BYTE);
+            }
 
             if(gw_af == AF_INET6)
             {
@@ -556,9 +565,7 @@ bool RouteSync::getEvpnNextHop(struct nlmsghdr *h, int received_bytes,
                 }
                 else
                 {
-                    SWSS_LOG_NOTICE("IPv6 tunnel nexthop not supported Nexthop:%s encap:%d encap_value:%d",
-                                    inet_ntop(gw_af, ipv6_address.s6_addr, nexthopaddr, MAX_ADDR_SIZE), encap, encap_value);
-                    return false;
+                    memcpy(gateaddr, ipv6_address.s6_addr, IPV6_MAX_BYTE);
                 }
             }
 
@@ -627,6 +634,7 @@ bool RouteSync::getEvpnNextHop(struct nlmsghdr *h, int received_bytes,
                         gate = RTA_DATA(subtb[RTA_GATEWAY]);
                     }
 
+                    gw_af = AF_INET;
                     if (gate)
                     {
                         if (RTA_PAYLOAD(subtb[RTA_GATEWAY]) <= IPV4_MAX_BYTE)
@@ -640,6 +648,15 @@ bool RouteSync::getEvpnNextHop(struct nlmsghdr *h, int received_bytes,
                             gw_af = AF_INET6;                    
                         }
                     }
+                    else if (subtb[RTA_VIA])
+                    {
+                        struct rtvia *via = (struct rtvia *)RTA_DATA(subtb[RTA_VIA]);
+                        gw_af = via->rtvia_family;
+                        if (gw_af == AF_INET6)
+                            memcpy(ipv6_address.s6_addr, via->rtvia_addr, IPV6_MAX_BYTE);
+                        else
+                            memcpy(gateaddr, via->rtvia_addr, IPV4_MAX_BYTE);
+                    }
                     
                     if(gw_af == AF_INET6)
                     {
@@ -650,9 +667,7 @@ bool RouteSync::getEvpnNextHop(struct nlmsghdr *h, int received_bytes,
                         }
                         else
                         {
-                            SWSS_LOG_NOTICE("IPv6 tunnel nexthop not supported Nexthop:%s encap:%d encap_value:%d",
-                                            inet_ntop(gw_af, ipv6_address.s6_addr, nexthopaddr, MAX_ADDR_SIZE), encap, encap_value);
-                            return false;
+                            memcpy(gateaddr, ipv6_address.s6_addr, IPV6_MAX_BYTE);
                         }
                     }
                     
@@ -690,7 +705,7 @@ bool RouteSync::getEvpnNextHop(struct nlmsghdr *h, int received_bytes,
                         return false;
                     }
 
-                    if (gate)
+                    if (gate || subtb[RTA_VIA])
                     {
                         if (ecmp_count)
                         {
