@@ -316,13 +316,14 @@ size_t VNetVrfObject::getRouteCount() const
 
 bool VNetVrfObject::getRouteNextHop(IpPrefix& ipPrefix, nextHop& nh)
 {
-    if (!hasRoute(ipPrefix))
+    const auto route = routes_.find(ipPrefix);
+    if (route == routes_.end())
     {
         SWSS_LOG_INFO("VNET route '%s' does'nt exist", ipPrefix.to_string().c_str());
         return false;
     }
 
-    nh = routes_.at(ipPrefix);
+    nh = route->second;
     return true;
 }
 
@@ -522,6 +523,7 @@ bool VNetOrch::addOperation(const Request& request)
     set<string> tunnel_list = {};
     string scope;
     swss::MacAddress overlay_dmac;
+    set<string> decap_tunnel_list = {};
 
     for (const auto& name: request.getAttrFieldNames())
     {
@@ -560,6 +562,15 @@ bool VNetOrch::addOperation(const Request& request)
         else if (name == "overlay_dmac")
         {
             overlay_dmac = request.getAttrMacAddress("overlay_dmac");
+        }
+        else if (name == "decap_tunnel_list")
+        {
+            decap_tunnel_list = request.getAttrSet("decap_tunnel_list");
+        }
+        else if (name == "evpn_enabled")
+        {
+            // Consumed by bgpcfgd to generate the FRR EVPN Type-5 config; no SAI attribute
+            continue;
         }
         else
         {
@@ -624,14 +635,28 @@ bool VNetOrch::addOperation(const Request& request)
 
             if (it == std::end(vnet_table_))
             {
+                for (const auto& tun_name : tunnels)
+                {
+                    decap_tunnel_list.erase(tun_name);
+                }
+
+                for (const auto& decap_tunnel : decap_tunnel_list)
+                {
+                    if (!vxlan_orch->isTunnelExists(decap_tunnel))
+                    {
+                        SWSS_LOG_WARN("Vxlan tunnel '%s' doesn't exist", decap_tunnel.c_str());
+                        return false;
+                    }
+                }
+
                 if (!tunnel_list.empty())
                 {
-                    VNetInfoMultiTunnel vnet_info = { tunnel_list, vni, peer_list, scope, advertise_prefix, overlay_dmac };
+                    VNetInfoMultiTunnel vnet_info = { tunnel_list, vni, peer_list, scope, advertise_prefix, overlay_dmac, decap_tunnel_list };
                     obj = createObject<VNetVrfObject>(vnet_name, vnet_info, attrs);
                 }
                 else
                 {
-                    VNetInfo vnet_info = { tunnel, vni, peer_list, scope, advertise_prefix, overlay_dmac };
+                    VNetInfo vnet_info = { tunnel, vni, peer_list, scope, advertise_prefix, overlay_dmac, decap_tunnel_list };
                     obj = createObject<VNetVrfObject>(vnet_name, vnet_info, attrs);
                 }
 
@@ -643,6 +668,17 @@ bool VNetOrch::addOperation(const Request& request)
                     {
                         SWSS_LOG_ERROR("VNET '%s', tunnel '%s', map create failed",
                                     vnet_name.c_str(), tun_name.c_str());
+                        return false;
+                    }
+                }
+
+                for (const auto& decap_tunnel : decap_tunnel_list)
+                {
+                    if (!vxlan_orch->createVxlanTunnelMap(decap_tunnel, TUNNEL_MAP_T_VIRTUAL_ROUTER, vni,
+                                                          vrf_obj->getEncapMapId(), vrf_obj->getDecapMapId(), VXLAN_ENCAP_TTL))
+                    {
+                        SWSS_LOG_ERROR("VNET '%s', decap tunnel '%s', map create failed",
+                                        vnet_name.c_str(), decap_tunnel.c_str());
                         return false;
                     }
                 }
@@ -714,6 +750,17 @@ bool VNetOrch::delOperation(const Request& request)
             {
                 SWSS_LOG_ERROR("VNET '%s': Routes are still present", vnet_name.c_str());
                 return false;
+            }
+
+            const set<string> decap_tunnels = vrf_obj->getDecapTunnelList();
+            for (const auto& decap_tunnel : decap_tunnels)
+            {
+                if (!vxlan_orch->removeVxlanTunnelMap(decap_tunnel, vrf_obj->getVni()))
+                {
+                    SWSS_LOG_ERROR("VNET '%s' decap map delete failed", vnet_name.c_str());
+                    return false;
+                }
+                vrf_obj->removeDecapTunnel(decap_tunnel);
             }
 
             set<string> tunnels = vrf_obj->getTunnelNames();
@@ -2233,6 +2280,16 @@ bool VNetRouteOrch::handleRoutes(const Request& request)
 {
     SWSS_LOG_ENTER();
 
+    if (request.getOperation() == SET_COMMAND)
+    {
+        const std::string& vnet = request.getKeyString(0);
+        const swss::IpPrefix prefix = request.getKeyIpPrefix(1);
+        if (deferIfTunnelRouteExists(vnet, prefix))
+        {
+            return false;
+        }
+    }
+
     std::vector<IpAddress> ip_addresses;
     string ifname = "";
 
@@ -2271,7 +2328,12 @@ bool VNetRouteOrch::handleRoutes(const Request& request)
     }
     else
     {
-        delRoute(ip_pfx);
+        auto route_itr = syncd_routes_.find(ip_pfx);
+        if (route_itr != syncd_routes_.end() &&
+            route_itr->second.find(vnet_name) != route_itr->second.end())
+        {
+            delRoute(ip_pfx);
+        }
     }
 
     if (vnet_orch_->isVnetExecVrf())
@@ -3626,6 +3688,11 @@ bool VNetRouteOrch::handleTunnel(const Request& request)
     auto ip_pfx = request.getKeyIpPrefix(1);
     auto op = request.getOperation();
 
+    if (op == SET_COMMAND && deferIfRegularRouteExists(vnet_name, ip_pfx))
+    {
+        return false;
+    }
+
     vnet_tunnel_route_check_directly_connected[vnet_name] = check_directly_connected;
 
     SWSS_LOG_INFO("VNET-RT '%s' op '%s' for pfx %s", vnet_name.c_str(),
@@ -3734,6 +3801,50 @@ bool VNetRouteOrch::handleTunnel(const Request& request)
             consistent_hashing_buckets);
     }
 
+    return true;
+}
+
+bool VNetRouteOrch::deferIfTunnelRouteExists(const std::string& vnet,
+                                             const swss::IpPrefix& prefix)
+{
+    SWSS_LOG_ENTER();
+
+    if (!vnet_orch_->isVnetExecVrf() || !vnet_orch_->isVnetExists(vnet))
+    {
+        return false;
+    }
+
+    auto it = syncd_tunnel_routes_.find(vnet);
+    if (it == syncd_tunnel_routes_.end() || it->second.find(prefix) == it->second.end())
+    {
+        return false;
+    }
+
+    SWSS_LOG_INFO("VNET_ROUTE SET deferred: vnet=%s prefix=%s "
+                  "waiting for VNET_ROUTE_TUNNEL DEL for same prefix)",
+                  vnet.c_str(), prefix.to_string().c_str());
+    return true;
+}
+
+bool VNetRouteOrch::deferIfRegularRouteExists(const std::string& vnet,
+                                              const swss::IpPrefix& prefix)
+{
+    SWSS_LOG_ENTER();
+
+    if (!vnet_orch_->isVnetExecVrf() || !vnet_orch_->isVnetExists(vnet))
+    {
+        return false;
+    }
+
+    const auto& routes = vnet_orch_->getTypePtr<VNetVrfObject>(vnet)->getRouteMap();
+    if (routes.find(prefix) == routes.end())
+    {
+        return false;
+    }
+
+    SWSS_LOG_INFO("VNET_ROUTE_TUNNEL SET deferred: vnet=%s prefix=%s "
+                  "waiting for VNET_ROUTE DEL for same prefix",
+                  vnet.c_str(), prefix.to_string().c_str());
     return true;
 }
 
