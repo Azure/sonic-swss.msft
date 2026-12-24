@@ -42,6 +42,7 @@ private:
 
     Table m_statePortTable, m_stateLagTable, m_stateVlanTable, m_stateIntfTable, m_stateNeighRestoreTable;
     struct nl_sock *m_nl_sock;
+    struct nl_sock *m_nl_query_sock;
 };
 
 }

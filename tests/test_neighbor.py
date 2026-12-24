@@ -421,6 +421,77 @@ class TestNeighbor(object):
         (exitcode, output) = dvs.runcmd(['sh', '-c', "supervisorctl status nbrmgrd | awk '{print $2}'"])
         assert output == "RUNNING\n"
 
+    def send_resolve_request(self, dvs, interface, ip):
+        appl_db = swsscommon.DBConnector(swsscommon.APPL_DB, dvs.redis_sock, 0)
+        prod_state_tbl = swsscommon.ProducerStateTable(appl_db, swsscommon.APP_NEIGH_RESOLVE_TABLE_NAME)
+        fvs = swsscommon.FieldValuePairs([("mac", "00:00:00:00:00:00")])
+        prod_state_tbl.set(interface + ":" + ip, fvs)
+
+    def get_kernel_neighbor(self, dvs, interface, ip):
+        (exitcode, output) = dvs.runcmd(['sh', '-c', "ip neigh show {} dev {}".format(ip, interface)])
+        return output.strip()
+
+    def test_ResolveKeepsPermanentNeighbor(self, dvs, testlog):
+        self.setup_db(dvs)
+
+        self.set_admin_status("Ethernet8", "up")
+        self.create_l3_intf("Ethernet8", "")
+        self.add_ip_address("Ethernet8", "10.0.0.1/24")
+
+        # e.g. the RFC 5549 neighbor zebra installs for BGP unnumbered, plus more
+        # entries so that several resolve requests are handled back to back
+        neighbors = {
+            "169.254.0.1": "00:01:02:03:04:05",
+            "10.0.0.2": "00:01:02:03:04:06",
+            "10.0.0.3": "00:01:02:03:04:07",
+            "10.0.0.4": "00:01:02:03:04:08",
+        }
+        for ip, mac in neighbors.items():
+            dvs.runcmd("ip neigh replace {} lladdr {} dev Ethernet8 nud permanent".format(ip, mac))
+            assert "PERMANENT" in self.get_kernel_neighbor(dvs, "Ethernet8", ip)
+
+        for ip in neighbors:
+            self.send_resolve_request(dvs, "Ethernet8", ip)
+        time.sleep(2)
+
+        for ip, mac in neighbors.items():
+            neigh = self.get_kernel_neighbor(dvs, "Ethernet8", ip)
+            assert "PERMANENT" in neigh and mac in neigh, neigh
+
+        (exitcode, output) = dvs.runcmd(['sh', '-c', "supervisorctl status nbrmgrd | awk '{print $2}'"])
+        assert output == "RUNNING\n"
+
+        for ip in neighbors:
+            dvs.runcmd("ip neigh del {} dev Ethernet8".format(ip))
+        self.remove_ip_address("Ethernet8", "10.0.0.1/24")
+        self.remove_l3_intf("Ethernet8")
+        self.set_admin_status("Ethernet8", "down")
+
+    def test_ResolveCreatesMissingNeighbor(self, dvs, testlog):
+        self.setup_db(dvs)
+
+        self.set_admin_status("Ethernet8", "up")
+        self.create_l3_intf("Ethernet8", "")
+        self.add_ip_address("Ethernet8", "10.0.0.1/24")
+
+        assert self.get_kernel_neighbor(dvs, "Ethernet8", "10.0.0.3") == ""
+
+        self.send_resolve_request(dvs, "Ethernet8", "10.0.0.3")
+
+        # No reply is expected, so just check that nbrmgrd made the kernel start resolving
+        neigh = ""
+        for _ in range(5):
+            time.sleep(0.5)
+            neigh = self.get_kernel_neighbor(dvs, "Ethernet8", "10.0.0.3")
+            if neigh:
+                break
+        assert neigh != "" and "PERMANENT" not in neigh, neigh
+
+        dvs.runcmd("ip neigh del 10.0.0.3 dev Ethernet8")
+        self.remove_ip_address("Ethernet8", "10.0.0.1/24")
+        self.remove_l3_intf("Ethernet8")
+        self.set_admin_status("Ethernet8", "down")
+
     def test_Ipv4LinkLocalNeighbor(self, dvs, testlog):
         self.setup_db(dvs)
 
