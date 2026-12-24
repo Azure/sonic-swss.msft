@@ -121,6 +121,15 @@ NbrMgr::NbrMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, con
         nl_socket_free(m_nl_query_sock);
         m_nl_query_sock = NULL;
     }
+    else
+    {
+        /*
+         * With auto ACK, every lookup is answered by the reply plus an ACK. Only the
+         * reply is read, so the ACK would be read by the next lookup instead of its
+         * own reply. Without the ACK, the kernel answers with exactly one message.
+         */
+        nl_socket_disable_auto_ack(m_nl_query_sock);
+    }
 
     auto consumerStateTable = new swss::ConsumerStateTable(appDb, APP_NEIGH_RESOLVE_TABLE_NAME,
                               TableConsumable::DEFAULT_POP_BATCH_SIZE, default_orch_pri);

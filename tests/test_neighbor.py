@@ -438,20 +438,31 @@ class TestNeighbor(object):
         self.create_l3_intf("Ethernet8", "")
         self.add_ip_address("Ethernet8", "10.0.0.1/24")
 
-        # e.g. the RFC 5549 neighbor zebra installs for BGP unnumbered
-        dvs.runcmd("ip neigh replace 169.254.0.1 lladdr 00:01:02:03:04:05 dev Ethernet8 nud permanent")
-        assert "PERMANENT" in self.get_kernel_neighbor(dvs, "Ethernet8", "169.254.0.1")
+        # e.g. the RFC 5549 neighbor zebra installs for BGP unnumbered, plus more
+        # entries so that several resolve requests are handled back to back
+        neighbors = {
+            "169.254.0.1": "00:01:02:03:04:05",
+            "10.0.0.2": "00:01:02:03:04:06",
+            "10.0.0.3": "00:01:02:03:04:07",
+            "10.0.0.4": "00:01:02:03:04:08",
+        }
+        for ip, mac in neighbors.items():
+            dvs.runcmd("ip neigh replace {} lladdr {} dev Ethernet8 nud permanent".format(ip, mac))
+            assert "PERMANENT" in self.get_kernel_neighbor(dvs, "Ethernet8", ip)
 
-        self.send_resolve_request(dvs, "Ethernet8", "169.254.0.1")
+        for ip in neighbors:
+            self.send_resolve_request(dvs, "Ethernet8", ip)
         time.sleep(2)
 
-        neigh = self.get_kernel_neighbor(dvs, "Ethernet8", "169.254.0.1")
-        assert "PERMANENT" in neigh and "00:01:02:03:04:05" in neigh, neigh
+        for ip, mac in neighbors.items():
+            neigh = self.get_kernel_neighbor(dvs, "Ethernet8", ip)
+            assert "PERMANENT" in neigh and mac in neigh, neigh
 
         (exitcode, output) = dvs.runcmd(['sh', '-c', "supervisorctl status nbrmgrd | awk '{print $2}'"])
         assert output == "RUNNING\n"
 
-        dvs.runcmd("ip neigh del 169.254.0.1 dev Ethernet8")
+        for ip in neighbors:
+            dvs.runcmd("ip neigh del {} dev Ethernet8".format(ip))
         self.remove_ip_address("Ethernet8", "10.0.0.1/24")
         self.remove_l3_intf("Ethernet8")
         self.set_admin_status("Ethernet8", "down")
